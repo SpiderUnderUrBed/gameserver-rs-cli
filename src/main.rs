@@ -1,3 +1,4 @@
+mod api;
 mod databasespec;
 mod gameserverspec;
 mod jsondatabase;
@@ -10,16 +11,21 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::env;
 use tokio::io::AsyncBufReadExt;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Message, client::IntoClientRequest, http::Request},
-};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
+    api::{
+        add_node, add_server, await_server_status, change_node, change_node_request, create_user,
+        delete_server, delete_user, get_current_node, get_nodes, get_server, get_servers,
+        get_settings, get_users, set_server, set_settings, start_server, stop_server, websocket,
+    },
     databasespec::{Database, LocalNode, LocalNodeType},
-    gameserverspec::{Node, NodeArgs, RetrieveElement, Server, ServerArgs, SettingsArgs, UserCreateArgs, UserDeleteArgs, UserSettings},
+    gameserverspec::{
+        Node, NodeArgs, RetrieveElement, Server, ServerArgs, SettingsArgs, UserCreateArgs,
+        UserDeleteArgs, UserSettings,
+    },
     jsondatabase::{ensure_db, load_db, save_db},
-    types::{ChangeNodeRequest, IncomingMessage, IncomingMessageWithValue},
+    types::{ChangeNodeRequest, IncomingMessage},
 };
 use gameserverspec::Settings;
 
@@ -193,7 +199,7 @@ pub enum SettingsType {
 pub enum UsersType {
     Create(UserCreateArgs),
     Get,
-    Delete(UserDeleteArgs)
+    Delete(UserDeleteArgs),
 }
 
 #[derive(Debug, Args)]
@@ -422,15 +428,7 @@ async fn main() {
                     if let Some(ref name) = args.node {
                         match nodes.iter().find(|n| &n.name == name).cloned() {
                             Some(node) => {
-                                let _ = client
-                                    .put(format!("{}/api/changenode", base_url(&state)))
-                                    .header("Authorization", auth_header(&state))
-                                    .json(&ChangeNodeRequest {
-                                        node_id: node.name.clone(),
-                                        server_id: "none".to_string(),
-                                    })
-                                    .send()
-                                    .await;
+                                let _ = change_node(&client, &state, &node).await;
                                 tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
                                 Some(node)
                             }
@@ -440,11 +438,7 @@ async fn main() {
                             }
                         }
                     } else {
-                        let get_settings_resp = client
-                            .get(format!("{}/api/getsettings", base_url(&state)))
-                            .header("Authorization", auth_header(&state))
-                            .send()
-                            .await;
+                        let get_settings_resp = get_settings(&client, &state).await;
 
                         if let Ok(r) = get_settings_resp {
                             if r.status().is_success() {
@@ -457,34 +451,15 @@ async fn main() {
                                             serde_json::json!("server-process"),
                                         );
                                     }
-                                    let _ = client
-                                        .post(format!("{}/api/setsettings", base_url(&state)))
-                                        .header("Authorization", auth_header(&state))
-                                        .json(&IncomingMessageWithValue {
-                                            message: updated,
-                                            message_type: String::new(),
-                                            authcode: String::new(),
-                                        })
-                                        .send()
-                                        .await;
+                                    let _ = set_settings(&client, &state, updated).await;
                                 }
                             }
                         }
 
-                        let sse_url = format!("{}/api/awaitserverstatus", base_url(&state));
                         let mut chosen: Option<LocalNode> = None;
 
                         for node in &nodes {
-                            let switch_resp = client
-                                .put(format!("{}/api/changenode", base_url(&state)))
-                                .header("Authorization", auth_header(&state))
-                                .json(&ChangeNodeRequest {
-                                    node_id: node.name.clone(),
-                                    server_id: "none".to_string(),
-                                })
-                                .send()
-                                .await;
-
+                            let switch_resp = change_node(&client, &state, &node).await;
                             if let Err(e) = switch_resp {
                                 eprintln!("Failed to switch to node '{}': {}", node.name, e);
                                 continue;
@@ -492,11 +467,7 @@ async fn main() {
 
                             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
-                            let sse_resp = client
-                                .get(&sse_url)
-                                .header("Authorization", auth_header(&state))
-                                .send()
-                                .await;
+                            let sse_resp = await_server_status(&client, &state).await;
 
                             let status = match sse_resp {
                                 Ok(mut r) if r.status().is_success() => {
@@ -545,15 +516,7 @@ async fn main() {
                         }
 
                         if let Some(ref chosen_node) = chosen {
-                            let _ = client
-                                .put(format!("{}/api/changenode", base_url(&state)))
-                                .header("Authorization", auth_header(&state))
-                                .json(&ChangeNodeRequest {
-                                    node_id: chosen_node.name.clone(),
-                                    server_id: "none".to_string(),
-                                })
-                                .send()
-                                .await;
+                            let _ = change_node(&client, &state, &chosen_node).await;
                             tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
                         }
 
@@ -682,15 +645,10 @@ async fn main() {
                 }
             }
 
-
             let force_recreate = args.force_recreate || (!args.force_reuse);
 
             if force_recreate {
-                let server_status_resp = client
-                    .get(format!("{}/api/awaitserverstatus", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await;
+                let server_status_resp = await_server_status(&client, &state).await;
 
                 let is_running = match server_status_resp {
                     Ok(mut r) if r.status().is_success() => {
@@ -727,44 +685,21 @@ async fn main() {
                     return;
                 }
 
-                let _ = client
-                    .post(format!("{}/api/deleteserver", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .json(&serde_json::json!({
-                        "message": "",
-                        "type": "command",
-                        "authcode": "",
-                        "metadata": {
-                            "kind": "DeleteServer",
-                            "data": {
-                                "delete_server_name": servername,
-                                "delete_server_files": false
-                            }
-                        }
-                    }))
-                    .send()
-                    .await;
+                let _ = delete_server(&client, &state, servername.clone(), false).await;
 
-                let create_response = client
-                    .post(format!("{}/api/addserver", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .json(&serde_json::json!({
-                        "element": {
-                            "kind": "Server",
-                            "data": {
-                                "servername": servername,
-                                "provider": "custom",
-                                "providertype": "",
-                                "location": server_location,
-                                "sandbox": false,
-                                "server_metadata": {}
-                            }
-                        },
-                        "jwt": "",
-                        "require_auth": false
-                    }))
-                    .send()
-                    .await;
+                let create_response = add_server(
+                    &client,
+                    &state,
+                    serde_json::json!({
+                        "servername": servername,
+                        "provider": "custom",
+                        "providertype": "",
+                        "location": server_location,
+                        "sandbox": false,
+                        "server_metadata": {}
+                    }),
+                )
+                .await;
 
                 match create_response {
                     Ok(r) if r.status().is_success() => {
@@ -780,11 +715,7 @@ async fn main() {
                     }
                 }
             } else {
-                let servers_response = client
-                    .get(format!("{}/api/servers", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await;
+                let servers_response = get_servers(&client, &state).await;
 
                 let server_exists = match servers_response {
                     Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
@@ -807,26 +738,19 @@ async fn main() {
                 if server_exists {
                     println!("Server '{}' already exists, reusing it", servername);
                 } else {
-                    let create_response = client
-                        .post(format!("{}/api/addserver", base_url(&state)))
-                        .header("Authorization", auth_header(&state))
-                        .json(&serde_json::json!({
-                            "element": {
-                                "kind": "Server",
-                                "data": {
-                                    "servername": servername,
-                                    "provider": "custom",
-                                    "providertype": "",
-                                    "location": server_location,
-                                    "sandbox": false,
-                                    "server_metadata": {}
-                                }
-                            },
-                            "jwt": "",
-                            "require_auth": false
-                        }))
-                        .send()
-                        .await;
+                    let create_response = add_server(
+                        &client,
+                        &state,
+                        serde_json::json!({
+                            "servername": servername,
+                            "provider": "custom",
+                            "providertype": "",
+                            "location": server_location,
+                            "sandbox": false,
+                            "server_metadata": {}
+                        }),
+                    )
+                    .await;
 
                     match create_response {
                         Ok(r) if r.status().is_success() => {
@@ -847,19 +771,7 @@ async fn main() {
                 }
             }
 
-            let set_response = client
-                .post(format!("{}/api/setserver", base_url(&state)))
-                .header("Authorization", auth_header(&state))
-                .json(&serde_json::json!({
-                    "element": {
-                        "kind": "String",
-                        "data": servername
-                    },
-                    "jwt": "",
-                    "require_auth": false
-                }))
-                .send()
-                .await;
+            let set_response = set_server(&client, &state, servername.clone()).await;
 
             match set_response {
                 Ok(r) if r.status().is_success() => {}
@@ -883,11 +795,7 @@ async fn main() {
                 return;
             }
 
-            let start_response = client
-                .post(format!("{}/api/startserver", base_url(&state)))
-                .header("Authorization", auth_header(&state))
-                .send()
-                .await;
+            let start_response = start_server(&client, &state).await;
 
             match start_response {
                 Ok(r) if r.status().is_success() => println!("Server started"),
@@ -897,28 +805,16 @@ async fn main() {
         }
         Some(Commands::Settings(cmd)) => match cmd.action {
             SettingsType::Set(args) => {
-                let response = client
-                    .get(format!("{}/api/getsettings", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = get_settings(&client, &state).await.unwrap();
 
                 if response.status().is_success() {
                     let body = response.json::<Settings>().await.unwrap();
                     let settings = args.merge(body);
 
-                    let response = client
-                        .post(format!("{}/api/setsettings", base_url(&state)))
-                        .header("Authorization", auth_header(&state))
-                        .json(&IncomingMessageWithValue {
-                            message: serde_json::to_value(settings).unwrap(),
-                            message_type: String::new(),
-                            authcode: String::new(),
-                        })
-                        .send()
-                        .await
-                        .unwrap();
+                    let response =
+                        set_settings(&client, &state, serde_json::to_value(settings).unwrap())
+                            .await
+                            .unwrap();
 
                     if response.status().is_success() {
                         println!("Successfuly changed settings");
@@ -930,12 +826,7 @@ async fn main() {
                 }
             }
             SettingsType::Get => {
-                let response = client
-                    .get(format!("{}/api/getsettings", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = get_settings(&client, &state).await.unwrap();
 
                 if response.status().is_success() {
                     match response.json::<serde_json::Value>().await {
@@ -951,12 +842,7 @@ async fn main() {
         },
         Some(Commands::Users(cmd)) => match cmd.action {
             UsersType::Get => {
-                let response = client
-                    .get(format!("{}/api/users", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = get_users(&client, &state).await.unwrap();
 
                 if response.status().is_success() {
                     match response.json::<serde_json::Value>().await {
@@ -968,47 +854,40 @@ async fn main() {
                 } else {
                     eprintln!("request failed: {}", response.status());
                 }
-            },
+            }
             UsersType::Delete(user_args) => {
                 let user_perms: Vec<String> = vec![];
-                let response = client
-                    .post(format!("{}/api/deleteuser", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .json(&serde_json::json!({
-                        "element": {
-                            "kind": "User",
-                            "data": {
-                                "user": user_args.username,
-                                "password": "".to_string(),
-                                "user_perms": user_perms,
-                                "settings": UserSettings::default()
-                            }
-                        },
-                        "jwt": "",
-                        "require_auth": false
-                    }))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = delete_user(
+                    &client,
+                    &state,
+                    serde_json::json!({
+                        "user": user_args.username,
+                        "password": "",
+                        "user_perms": user_perms,
+                        "settings": UserSettings::default()
+                    }),
+                )
+                .await
+                .unwrap();
                 if response.status().is_success() {
                     println!("User deleted successfully");
                 } else {
                     eprintln!("request failed: {}", response.status());
                 }
-            },  
+            }
             UsersType::Create(user_args) => {
                 let user = user_args.into_user();
-                let response = client
-                    .post(format!("{}/api/createuser", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .json(&serde_json::json!({
+                let response = create_user(
+                    &client,
+                    &state,
+                    serde_json::json!({
                         "user": user.username,
                         "password": user.password_hash.unwrap_or_default(),
                         "user_perms": user.user_perms
-                    }))
-                    .send()
-                    .await
-                    .unwrap();
+                    }),
+                )
+                .await
+                .unwrap();
 
                 if response.status().is_success() {
                     println!("User created successfully");
@@ -1020,20 +899,13 @@ async fn main() {
         Some(Commands::Nodes(cmd)) => match cmd.action {
             NodesType::Create(node_args) => {
                 let node = node_args.into_node();
-                let response = client
-                    .post(format!("{}/api/addnode", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .json(&serde_json::json!({
-                        "element": {
-                            "kind": "Node",
-                            "data": node
-                        },
-                        "jwt": "",
-                        "require_auth": false
-                    }))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = add_node(
+                    &client,
+                    &state,
+                    serde_json::to_value(node).unwrap_or_default(),
+                )
+                .await
+                .unwrap();
 
                 if response.status().is_success() {
                     println!("Node created successfully");
@@ -1042,12 +914,7 @@ async fn main() {
                 }
             }
             NodesType::Get => {
-                let response = client
-                    .get(format!("{}/api/nodes", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = get_nodes(&client, &state).await.unwrap();
 
                 if response.status().is_success() {
                     match response.json::<serde_json::Value>().await {
@@ -1064,20 +931,13 @@ async fn main() {
         Some(Commands::Server(cmd)) => match cmd.action {
             ServersType::Create(server_args) => {
                 let server = server_args.into_server();
-                let response = client
-                    .post(format!("{}/api/addserver", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .json(&serde_json::json!({
-                        "element": {
-                            "kind": "Server",
-                            "data": server
-                        },
-                        "jwt": "",
-                        "require_auth": false
-                    }))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = add_server(
+                    &client,
+                    &state,
+                    serde_json::to_value(server).unwrap_or_default(),
+                )
+                .await
+                .unwrap();
 
                 if response.status().is_success() {
                     println!("Server created successfully");
@@ -1086,12 +946,7 @@ async fn main() {
                 }
             }
             ServersType::Get => {
-                let response = client
-                    .get(format!("{}/api/servers", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = get_servers(&client, &state).await.unwrap();
 
                 if response.status().is_success() {
                     match response.json::<serde_json::Value>().await {
@@ -1105,13 +960,7 @@ async fn main() {
                 }
             }
             ServersType::Start => {
-                // /api/startserver is a POST with no body, auth via header
-                let response = client
-                    .post(format!("{}/api/startserver", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = start_server(&client, &state).await.unwrap();
 
                 if response.status().is_success() {
                     println!("Server start command sent");
@@ -1120,13 +969,7 @@ async fn main() {
                 }
             }
             ServersType::Stop => {
-                // /api/stopserver is a POST with no body, auth via header
-                let response = client
-                    .post(format!("{}/api/stopserver", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await
-                    .unwrap();
+                let response = stop_server(&client, &state).await.unwrap();
 
                 if response.status().is_success() {
                     println!("Server stop command sent");
@@ -1135,23 +978,7 @@ async fn main() {
                 }
             }
             ServersType::Delete(args) => {
-                // /api/deleteserver expects IncomingMessageWithMetadata with MetadataTypes::DeleteServer
-                let response = client
-                    .post(format!("{}/api/deleteserver", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .json(&serde_json::json!({
-                        "message": "",
-                        "type": "command",
-                        "authcode": "",
-                        "metadata": {
-                            "kind": "DeleteServer",
-                            "data": {
-                                "delete_server_name": args.servername,
-                                "delete_server_files": args.delete_files
-                            }
-                        }
-                    }))
-                    .send()
+                let response = delete_server(&client, &state, args.servername, args.delete_files)
                     .await
                     .unwrap();
 
@@ -1162,19 +989,7 @@ async fn main() {
                 }
             }
             ServersType::Set(args) => {
-                // /api/setserver expects ModifyElementData with Element::String(servername)
-                let response = client
-                    .post(format!("{}/api/setserver", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .json(&serde_json::json!({
-                        "element": {
-                            "kind": "String",
-                            "data": args.servername
-                        },
-                        "jwt": "",
-                        "require_auth": false
-                    }))
-                    .send()
+                let response = set_server(&client, &state, args.servername.clone())
                     .await
                     .unwrap();
 
@@ -1188,27 +1003,23 @@ async fn main() {
         Some(Commands::State(cmd)) => match cmd.action {
             // Runs a bunch of fetches to several routes to kinda show the 'state' of things
             StateType::Get => {
-                let node_response = client
-                    .get(format!("{}/api/getcurrentnode", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .send()
-                    .await
-                    .unwrap();
+                let node_response = get_current_node(&client, &state).await.unwrap();
 
                 match node_response.json::<Node>().await {
                     Ok(body) => println!("{}", serde_yaml::to_string(&body).unwrap_or_default()),
                     Err(err) => eprintln!("{:#?}", err),
                 }
 
-                let current_server_response = client
-                    .post(format!("{}/api/getserver", base_url(&state)))
-                    .header("Authorization", auth_header(&state))
-                    .json(&RetrieveElement {
+                let current_server_response = get_server(
+                    &client,
+                    &state,
+                    serde_json::to_value(RetrieveElement {
                         element: String::new(),
                     })
-                    .send()
-                    .await
-                    .unwrap();
+                    .unwrap_or_default(),
+                )
+                .await
+                .unwrap();
 
                 match current_server_response.json::<Server>().await {
                     Ok(body) => println!("{}", serde_yaml::to_string(&body).unwrap_or_default()),
@@ -1217,11 +1028,7 @@ async fn main() {
             }
             StateType::Set(state_args) => {
                 if let Some(request) = state_args.into_change_node_request() {
-                    let response = client
-                        .put(format!("{}/api/changenode", base_url(&state)))
-                        .header("Authorization", auth_header(&state))
-                        .json(&request)
-                        .send()
+                    let response = change_node_request(&client, &state, &request)
                         .await
                         .unwrap();
                     if response.status().is_success() {
@@ -1246,25 +1053,7 @@ async fn main() {
         },
         Some(Commands::Stream(cmd)) => match cmd.action {
             StreamType::Follow => {
-                let url = state.db.command_settings.url.unwrap();
-                let ws_url = format!(
-                    "{}/api/ws",
-                    url.replace("http://", "ws://")
-                        .replace("https://", "wss://")
-                );
-
-                let mut request = ws_url.into_client_request().unwrap();
-                request.headers_mut().insert(
-                    "Authorization",
-                    format!(
-                        "Bearer {}",
-                        state.db.command_settings.auth_token.unwrap_or_default()
-                    )
-                    .parse()
-                    .unwrap(),
-                );
-
-                let (ws_stream, _) = connect_async(request).await.expect("failed to connect");
+                let (ws_stream, _) = websocket(&state).await.expect("failed to connect");
                 let (_, mut read) = ws_stream.split();
 
                 let mut last_message: Option<String> = None;
@@ -1299,25 +1088,7 @@ async fn main() {
                 }
             }
             StreamType::Interact => {
-                let url = state.db.command_settings.url.unwrap_or(String::new());
-                let ws_url = format!(
-                    "{}/api/ws",
-                    url.replace("http://", "ws://")
-                        .replace("https://", "wss://")
-                );
-
-                let mut request = ws_url.into_client_request().unwrap();
-                request.headers_mut().insert(
-                    "Authorization",
-                    format!(
-                        "Bearer {}",
-                        state.db.command_settings.auth_token.unwrap_or_default()
-                    )
-                    .parse()
-                    .unwrap(),
-                );
-
-                let (ws_stream, _) = connect_async(request).await.expect("failed to connect");
+                let (ws_stream, _) = websocket(&state).await.expect("failed to connect");
                 let (mut write, mut read) = ws_stream.split();
 
                 let no_json = cmd.no_json;
