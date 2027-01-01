@@ -15,17 +15,14 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     api::{
-        add_node, add_server, await_server_status, change_node, change_node_request, create_user,
-        delete_server, delete_user, get_current_node, get_nodes, get_server, get_servers,
-        get_settings, get_users, set_server, set_settings, start_server, stop_server, websocket,
+        add_node, add_server, await_server_status, change_node, change_node_request, create_user, delete_server, delete_user, get_current_node, get_nodes, get_server, get_servers, get_settings, get_users, init_server, set_server, set_settings, start_server, stop_server, websocket
     },
     databasespec::{Database, LocalNode, LocalNodeType},
     gameserverspec::{
-        Node, NodeArgs, RetrieveElement, Server, ServerArgs, SettingsArgs, UserCreateArgs,
-        UserDeleteArgs, UserSettings,
+        Node, NodeArgs, RetrieveElement, Server, ServerArgs, SettingsArgs, UserCreateArgs, UserDeleteArgs, UserSettings
     },
     jsondatabase::{ensure_db, load_db, save_db},
-    types::{ChangeNodeRequest, IncomingMessage},
+    types::{ChangeNodeRequest, CreateServer, FrontendNodeCreateRequest, FrontendUserCreateRequest, IncomingMessage, ServerMetadata},
 };
 use gameserverspec::Settings;
 
@@ -165,6 +162,7 @@ pub enum ServersType {
     Get,
     Start,
     Stop,
+    Init,
     Delete(DeleteServerArgs),
     Set(SetServerArgs),
 }
@@ -206,14 +204,12 @@ pub enum UsersType {
 pub struct StateArgs {
     #[arg(long)]
     pub node_id: Option<String>,
-    #[arg(long)]
-    pub server_id: Option<String>,
 }
 
 impl StateArgs {
     pub fn into_change_node_request(self) -> Option<ChangeNodeRequest> {
-        match (self.node_id, self.server_id) {
-            (Some(node_id), Some(server_id)) => Some(ChangeNodeRequest { node_id, server_id }),
+        match self.node_id {
+            Some(node_id) => Some(ChangeNodeRequest { node_id }),
             _ => None,
         }
     }
@@ -690,14 +686,16 @@ async fn main() {
                 let create_response = add_server(
                     &client,
                     &state,
-                    serde_json::json!({
-                        "servername": servername,
-                        "provider": "custom",
-                        "providertype": "",
-                        "location": server_location,
-                        "sandbox": false,
-                        "server_metadata": {}
-                    }),
+                    CreateServer { 
+                        servername: servername.clone(), 
+                        provider: "custom".to_string(), 
+                        providertype: "".to_string(), 
+                        location: server_location, 
+                        sandbox: false, 
+                        create: true, 
+                        node: node.name.clone(), 
+                        server_metadata: ServerMetadata::default() 
+                    }
                 )
                 .await;
 
@@ -741,14 +739,16 @@ async fn main() {
                     let create_response = add_server(
                         &client,
                         &state,
-                        serde_json::json!({
-                            "servername": servername,
-                            "provider": "custom",
-                            "providertype": "",
-                            "location": server_location,
-                            "sandbox": false,
-                            "server_metadata": {}
-                        }),
+                       CreateServer { 
+                            servername: servername.clone(), 
+                            provider: "custom".to_string(), 
+                            providertype: "".to_string(), 
+                            location: server_location, 
+                            sandbox: false, 
+                            create: true, 
+                            node: node.name.clone(), 
+                            server_metadata: ServerMetadata::default() 
+                        }
                     )
                     .await;
 
@@ -880,11 +880,11 @@ async fn main() {
                 let response = create_user(
                     &client,
                     &state,
-                    serde_json::json!({
-                        "user": user.username,
-                        "password": user.password_hash.unwrap_or_default(),
-                        "user_perms": user.user_perms
-                    }),
+                    FrontendUserCreateRequest {
+                        user: user.username,
+                        password: user.password_hash.unwrap_or_default(),
+                        user_perms: user.user_perms
+                    }
                 )
                 .await
                 .unwrap();
@@ -902,7 +902,9 @@ async fn main() {
                 let response = add_node(
                     &client,
                     &state,
-                    serde_json::to_value(node).unwrap_or_default(),
+                    FrontendNodeCreateRequest { 
+                        nodename: node.nodename, ip: node.ip 
+                    },
                 )
                 .await
                 .unwrap();
@@ -930,11 +932,20 @@ async fn main() {
         },
         Some(Commands::Server(cmd)) => match cmd.action {
             ServersType::Create(server_args) => {
-                let server = server_args.into_server();
+                let server = server_args.clone().into_server();
                 let response = add_server(
                     &client,
                     &state,
-                    serde_json::to_value(server).unwrap_or_default(),
+                    CreateServer { 
+                        servername: server.servername, 
+                        provider: server.provider, 
+                        providertype: server.providertype, 
+                        location: server.location, 
+                        sandbox: server.sandbox, 
+                        create: server_args.create, 
+                        node: server.node, 
+                        server_metadata: server.server_metadata.into() 
+                    }
                 )
                 .await
                 .unwrap();
@@ -995,6 +1006,17 @@ async fn main() {
 
                 if response.status().is_success() {
                     println!("Server set to {}", args.servername);
+                } else {
+                    eprintln!("request failed: {}", response.status());
+                }
+            },
+            ServersType::Init => {
+                let response = init_server(&client, &state)
+                    .await
+                    .unwrap();
+
+                if response.status().is_success() {
+                    println!("Server created successfully");
                 } else {
                     eprintln!("request failed: {}", response.status());
                 }

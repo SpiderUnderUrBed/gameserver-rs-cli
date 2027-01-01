@@ -5,6 +5,8 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::types;
+
 #[derive(Debug)]
 pub struct DatabaseError(pub u16);
 
@@ -234,11 +236,28 @@ impl FromStr for UserPerm {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub enum UserType {
+    Odic,
+    Regular,
+    #[default]
+    Unknown
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct UserTimestamps {
+    pub settings_last_modified: Option<String>
+}
+
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct User {
     pub username: String,
     pub password_hash: Option<String>,
     pub user_perms: Vec<UserPerm>,
+    pub user_type: UserType,
+    pub timestamps: UserTimestamps,
+    pub settings: UserSettings
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -287,17 +306,25 @@ impl UserCreateArgs {
             username: self.username.unwrap_or_default(),
             password_hash: self.password,
             user_perms: self.user_perms.unwrap_or_default(),
+            ..Default::default()
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct NodeTimestamps {
+    pub servers_last_modified: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Node {
     pub nodename: String,
     pub ip: String,
     pub nodestatus: NodeStatus,
     pub nodetype: NodeType,
     pub k8s_type: K8sType,
+    pub servers: Vec<String>,
+    pub timestamps: NodeTimestamps,
 }
 
 #[derive(Args, Debug)]
@@ -307,11 +334,7 @@ pub struct NodeArgs {
     #[arg(long)]
     pub ip: Option<String>,
     #[arg(long)]
-    pub nodestatus: Option<NodeStatus>,
-    #[arg(long)]
     pub nodetype: Option<NodeType>,
-    #[arg(long)]
-    pub k8s_type: Option<K8sType>,
 }
 
 impl NodeArgs {
@@ -319,9 +342,8 @@ impl NodeArgs {
         Node {
             nodename: self.nodename.unwrap_or_default(),
             ip: self.ip.unwrap_or_default(),
-            nodestatus: self.nodestatus.unwrap_or_default(),
             nodetype: self.nodetype.unwrap_or_default(),
-            k8s_type: self.k8s_type.unwrap_or_default(),
+            ..Default::default()
         }
     }
 }
@@ -392,6 +414,12 @@ pub struct ServerMetadata {
     pub stop_keyword: Option<String>,
 }
 
+impl Into<types::ServerMetadata> for ServerMetadata {
+    fn into(self) -> types::ServerMetadata {
+        types::ServerMetadata { start_keyword: self.start_keyword, stop_keyword: self.stop_keyword }
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct ServerMetadataArgs {
     #[arg(long)]
@@ -420,14 +448,15 @@ pub struct Server {
     #[serde(default)]
     pub location: String,
     #[serde(default)]
-    pub node: Node,
+    pub node: String,
     #[serde(default)]
     pub sandbox: bool,
     #[serde(default)]
     pub server_metadata: ServerMetadata,
 }
 
-#[derive(Args, Debug)]
+
+#[derive(Args, Debug, Clone)]
 pub struct ServerArgs {
     #[arg(long)]
     pub servername: Option<String>,
@@ -437,12 +466,22 @@ pub struct ServerArgs {
     pub providertype: Option<String>,
     #[arg(long)]
     pub location: Option<String>,
-    #[arg(long, help = "JSON string of the node")]
+    #[arg(long, help = "node name")]
     pub node: Option<String>,
     #[arg(long)]
-    pub sandbox: Option<bool>,
-    #[arg(long, help = "JSON string of server metadata")]
-    pub server_metadata: Option<String>,
+    pub sandbox: bool,
+    #[arg(long)]
+    pub create: bool,
+    #[command(flatten)]
+    pub server_metadata: MetadataArgs,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct MetadataArgs {
+    #[arg(long)]
+    start_keyword: Option<String>,
+    #[arg(long)]
+    stop_keyword: Option<String>
 }
 
 impl ServerArgs {
@@ -456,11 +495,11 @@ impl ServerArgs {
                 .node
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default(),
-            sandbox: self.sandbox.unwrap_or_default(),
-            server_metadata: self
-                .server_metadata
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default(),
+            sandbox: self.sandbox,
+            server_metadata: ServerMetadata { 
+                start_keyword: self.server_metadata.start_keyword, 
+                stop_keyword: self.server_metadata.stop_keyword
+            }
         }
     }
 }

@@ -10,7 +10,7 @@ use tokio_tungstenite::{
 use crate::{
     AppState, auth_header, base_url,
     databasespec::LocalNode,
-    types::{ChangeNodeRequest, IncomingMessageWithValue},
+    types::{ChangeNodeRequest, CreateServer, FrontendNodeCreateRequest, FrontendUserCreateRequest, IncomingMessageWithValue},
 };
 
 pub async fn set_settings(
@@ -48,7 +48,6 @@ pub async fn change_node(
         .header("Authorization", auth_header(&state))
         .json(&ChangeNodeRequest {
             node_id: node.name.clone(),
-            server_id: "none".to_string(),
         })
         .send()
         .await
@@ -107,19 +106,23 @@ pub async fn delete_server(
 pub async fn add_server(
     client: &Client,
     state: &AppState,
-    server: Value,
+    server: CreateServer,
 ) -> Result<Response, Error> {
     client
         .post(format!("{}/api/addserver", base_url(state)))
         .header("Authorization", auth_header(state))
-        .json(&serde_json::json!({
-            "element": {
-                "kind": "Server",
-                "data": server
-            },
-            "jwt": "",
-            "require_auth": false
-        }))
+        .json(&server)
+        .send()
+        .await
+}
+
+pub async fn init_server(
+    client: &Client,
+    state: &AppState,
+) -> Result<Response, Error> {
+    client
+        .post(format!("{}/api/initserver", base_url(state)))
+        .header("Authorization", auth_header(state))
         .send()
         .await
 }
@@ -199,7 +202,7 @@ pub async fn delete_user(
 pub async fn create_user(
     client: &Client,
     state: &AppState,
-    user: Value,
+    user: FrontendUserCreateRequest,
 ) -> Result<Response, Error> {
     client
         .post(format!("{}/api/createuser", base_url(state)))
@@ -209,18 +212,11 @@ pub async fn create_user(
         .await
 }
 
-pub async fn add_node(client: &Client, state: &AppState, node: Value) -> Result<Response, Error> {
+pub async fn add_node(client: &Client, state: &AppState, node: FrontendNodeCreateRequest) -> Result<Response, Error> {
     client
         .post(format!("{}/api/addnode", base_url(state)))
         .header("Authorization", auth_header(state))
-        .json(&serde_json::json!({
-            "element": {
-                "kind": "Node",
-                "data": node
-            },
-            "jwt": "",
-            "require_auth": false
-        }))
+        .json(&node)
         .send()
         .await
 }
